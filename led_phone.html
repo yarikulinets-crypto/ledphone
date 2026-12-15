@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>LED Phone Control</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0d0d0d; color:#eee; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:12px; }
+  h1 { font-size:18px; margin:0 0 10px; color:#3498db; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  button { flex:1 1 30%; min-height:46px; border:1px solid #444; background:#1e1e1e; color:#eee; border-radius:8px; font-weight:700; font-size:13px; }
+  button:active { transform:scale(0.97); }
+  button.primary { background:#27ae60; border-color:#2ecc71; }
+  button.danger { background:#c0392b; border-color:#e74c3c; }
+  button.strobe { background:#e67e22; border-color:#f39c12; }
+  .colors button { min-height:52px; border:none; color:#fff; text-shadow:0 1px 2px #000; }
+  .colors { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:10px; }
+  .card { background:#1a1a1a; border:1px solid #2a2a2a; border-radius:10px; padding:10px; margin-bottom:10px; }
+  .card h2 { font-size:14px; margin:0 0 8px; color:#95a5a6; }
+  input[type=range] { width:100%; height:28px; accent-color:#3498db; }
+  .label { font-size:12px; color:#bbb; margin-bottom:4px; }
+  #log { font-size:12px; color:#9ad; white-space:pre-wrap; max-height:120px; overflow:auto; background:#111; padding:6px; border-radius:6px; }
+</style>
+</head>
+<body>
+<h1>LED PHONE CONTROL</h1>
+
+<div class="card">
+  <div class="row">
+    <button id="connectBtn" class="primary">Подключить ленту</button>
+    <button id="voiceBtn">Голос</button>
+    <button id="micMusicBtn">Музыка (микрофон)</button>
+  </div>
+  <div id="log">Готов.</div>
+</div>
+
+<div class="card">
+  <h2>ЦВЕТА</h2>
+  <div class="colors" id="colors"></div>
+</div>
+
+<div class="card">
+  <h2>СЦЕНЫ / ЭФФЕКТЫ</h2>
+  <div class="row" id="scenes"></div>
+  <div class="row">
+    <button id="strobeBtn" class="strobe">СТРОБ</button>
+    <button id="flashBtn" class="strobe">ФЛЕШ</button>
+    <button id="offBtn" class="danger">ВЫКЛЮЧИТЬ СВЕТ</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>ЯРКОСТЬ</h2>
+  <div class="label" id="brightLabel">100%</div>
+  <input type="range" id="brightness" min="5" max="100" value="100">
+</div>
+
+<script>
+const SERVICE_UUID = '0000fff0-0000-1000-8000-00805f9b34fb';
+const CHAR_UUID = '0000fff3-0000-1000-8000-00805f9b34fb';
+
+let device = null;
+let characteristic = null;
+let connected = false;
+
+const state = {
+  scene: localStorage.getItem('led_scene') || 'color',
+  lastColor: JSON.parse(localStorage.getItem('led_lastColor') || '[255,0,0]'),
+  brightness: parseInt(localStorage.getItem('led_brightness') || '100', 10),
+  strobe: false,
+  baseHue: 0,
+  baseR: 0, baseG: 0, baseB: 0,
+  acidTarget: null,
+  acidTime: 0,
+  flashStart: 0,
+  flashDuration: 0.5,
+  flashMix: 0,
+  musicActive: false,
+  audioCtx: null,
+  analyser: null,
+  micStream: null,
+  lastSend: 0,
+};
+
+if (state.scene === 'музыка' || state.scene === 'выкл') {
+  state.scene = 'фон';
+}
+
+const logEl = document.getElementById('log');
+function log(t) { logEl.textContent = t + '\n' + logEl.textContent; }
+
+function save() {
+  localStorage.setItem('led_scene', state.scene);
+  localStorage.setItem('led_lastColor', JSON.stringify(state.lastColor));
+  localStorage.setItem('led_brightness', state.brightness);
+}
+
+function sendFireAndForget(bytes) {
+  if (!characteristic || !connected) return;
+  try {
+    const u8 = new Uint8Array(bytes);
+    if (characteristic.properties.writeWithoutResponse && characteristic.writeValueWithoutResponse) {
+      characteristic.writeValueWithoutResponse(u8).catch(() => {});
+    } else {
+      characteristic.writeValue(u8).catch(() => {});
+    }
+  } catch(e) {}
+}
+
+async function sendAwait(bytes) {
+  if (!characteristic || !connected) return;
+  try {
+    const u8 = new Uint8Array(bytes);
+    if (characteristic.properties.writeWithoutResponse && characteristic.writeValueWithoutResponse) {
+      await characteristic.writeValueWithoutResponse(u8);
+    } else {
+      await characteristic.writeValue(u8);
+    }
+  } catch(e) { log('Ошибка отправки: ' + e.message); }
+}
+
+function sendBrightness(val) {
+  const v = Math.max(1, Math.min(100, Math.round(val)));
+  sendAwait([0x7e, 0x04, 0x01, v, 0x01, 0xff, 0x02, 0x01, 0xef]);
+}
+
+async function connect() {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [
+        { namePrefix: 'BLEDDM' },
+        { namePrefix: 'BLEDOM' },
+        { namePrefix: 'ELK-' }
+      ],
+      optionalServices: [0xfff0, SERVICE_UUID]
+    });
+    const server = await device.gatt.connect();
+    let service = null;
+    try {
+      service = await server.getPrimaryService(SERVICE_UUID);
+    } catch(e) {
+      const services = await server.getPrimaryServices();
+      for (const s of services) {
+        try {
+          const chars = await s.getCharacteristics();
+          for (const c of chars) {
+            if (c.properties.write || c.properties.writeWithoutResponse) {
+              service = s;
+              characteristic = c;
+              break;
+            }
+          }
+        } catch(_) {}
+        if (characteristic) break;
+      }
+    }
+    if (!characteristic) {
+      characteristic = await service.getCharacteristic(CHAR_UUID);
+    }
+    connected = true;
+    document.getElementById('connectBtn').textContent = 'Подключено';
+    log('Подключено к ' + device.name);
+    sendBrightness(state.brightness);
+  } catch (e) {
+    log('Ошибка Bluetooth: ' + e.message);
+  }
+}
+
+const COLORS = [
+  ['RED','#c0392b',[255,0,0]],
+  ['BLUE','#2980b9',[0,0,255]],
+  ['GREEN','#27ae60',[0,255,0]],
+  ['YELLOW','#f39c12',[255,255,0]],
+  ['WHITE','#ecf0f1',[255,255,255]],
+  ['PURPLE','#8e44ad',[255,0,255]],
+  ['CYAN','#00bcd4',[0,255,255]],
+  ['PINK','#e91e63',[255,105,180]],
+  ['ORANGE','#ff9800',[255,165,0]],
+  ['LIME','#76ff03',[50,255,50]],
+  ['MAGENTA','#d500f9',[255,0,100]],
+  ['GOLD','#ffd600',[255,215,0]],
+];
+
+const colorsEl = document.getElementById('colors');
+COLORS.forEach(([name, css, rgb]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.style.background = css;
+  b.onclick = () => {
+    state.strobe = false;
+    state.scene = 'color';
+    state.lastColor = rgb;
+    save();
+    log('Цвет: ' + name);
+  };
+  colorsEl.appendChild(b);
+});
+
+const SCENES = [
+  ['РАДУГА','радуга'],
+  ['ПОГОНЯ','погоня'],
+  ['ПУЛЬС','пульс'],
+  ['КИСЛОТА','кислота'],
+  ['ЗАКАТ','закат'],
+  ['ОКЕАН','океан'],
+  ['КИБЕРПАНК','киберпанк'],
+  ['ФОН','фон'],
+];
+
+const scenesEl = document.getElementById('scenes');
+SCENES.forEach(([label, id]) => {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.dataset.scene = id;
+  b.onclick = () => {
+    state.strobe = false;
+    state.scene = id;
+    save();
+    log('Сцена: ' + label);
+  };
+  scenesEl.appendChild(b);
+});
+
+document.getElementById('strobeBtn').onclick = () => {
+  state.strobe = !state.strobe;
+  log('Строб: ' + (state.strobe ? 'ВКЛ' : 'ВЫКЛ'));
+};
+
+document.getElementById('flashBtn').onclick = () => {
+  state.flashStart = performance.now() / 1000;
+  state.flashMix = 0;
+  log('Flash');
+};
+
+document.getElementById('offBtn').onclick = () => {
+  state.strobe = false;
+  state.scene = 'выкл';
+  save();
+  log('Свет выключен');
+};
+
+const brightSlider = document.getElementById('brightness');
+const brightLabel = document.getElementById('brightLabel');
+brightSlider.value = state.brightness;
+brightLabel.textContent = state.brightness + '%';
+brightSlider.oninput = () => {
+  state.brightness = parseInt(brightSlider.value, 10);
+  brightLabel.textContent = state.brightness + '%';
+  save();
+  sendBrightness(state.brightness);
+};
+
+let voiceActive = false;
+let recognition = null;
+let wakeLock = null;
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      log('Wake Lock активен (экран не гаснет)');
+    }
+  } catch(e) { log('Wake Lock не удалось: ' + e.message); }
+}
+
+function releaseWakeLock() {
+  if (wakeLock) { try { wakeLock.release(); } catch(_) {} wakeLock = null; }
+}
+
+function startVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { log('Голос не поддерживается'); return; }
+  recognition = new SR();
+  recognition.lang = 'ru-RU';
+  recognition.continuous = true;
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 1;
+  recognition.onresult = (e) => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (e.results[i].isFinal) {
+        const text = e.results[i][0].transcript.toLowerCase();
+        log('Голос: ' + text);
+        handleVoice(text);
+      }
+    }
+  };
+  recognition.onerror = (e) => {
+    log('Голос ошибка: ' + e.error);
+    if (voiceActive && e.error !== 'not-allowed' && e.error !== 'service-not-allowed') {
+      setTimeout(() => { if (voiceActive) { try { recognition.start(); } catch(_) {} } }, 800);
+    }
+  };
+  recognition.onend = () => {
+    if (voiceActive) {
+      try { recognition.start(); } catch(_) {}
+    }
+  };
+  try { recognition.start(); } catch(e) { log('Не удалось запустить: ' + e.message); }
+  voiceActive = true;
+  requestWakeLock();
+  document.getElementById('voiceBtn').textContent = 'Голос ВКЛ';
+  log('Голос включен (постоянно, экран не гаснет)');
+}
+
+function stopVoice() {
+  voiceActive = false;
+  if (recognition) { try { recognition.stop(); } catch(_) {} }
+  releaseWakeLock();
+  document.getElementById('voiceBtn').textContent = 'Голос';
+  log('Голос выключен');
+}
+
+document.getElementById('voiceBtn').onclick = () => {
+  if (voiceActive) stopVoice(); else startVoice();
+};
+
+function handleVoice(text) {
+  if (text.includes('яркость') || text.includes('ярче') || text.includes('темнее')) {
+    const m = text.match(/(\d+)/);
+    if (text.includes('полн') || text.includes('максим') || text.includes('сто')) {
+      state.brightness = 100;
+    } else if (m) {
+      state.brightness = parseInt(m[1], 10);
+    } else if (text.includes('уменьш') || text.includes('темнее')) {
+      state.brightness = Math.max(5, state.brightness - 10);
+    } else if (text.includes('увелич') || text.includes('ярче')) {
+      state.brightness = Math.min(100, state.brightness + 10);
+    }
+    brightSlider.value = state.brightness;
+    brightLabel.textContent = state.brightness + '%';
+    save();
+    sendBrightness(state.brightness);
+    return;
+  }
+  if (text.includes('выключ')) { document.getElementById('offBtn').click(); return; }
+  if (text.includes('строб')) {
+    if (text.includes('выключ')) { if (state.strobe) document.getElementById('strobeBtn').click(); }
+    else document.getElementById('strobeBtn').click();
+    return;
+  }
+  if (text.includes('вспышк') || text.includes('флеш')) { document.getElementById('flashBtn').click(); return; }
+  const map = [
+    ['музык','music'],
+    ['радуг','радуга'],
+    ['погон','погоня'],
+    ['пульс','пульс'],
+    ['кислот','кислота'],
+    ['закат','закат'],
+    ['океан','океан'],
+    ['кибер','киберпанк'],
+    ['фон','фон'],
+    ['красн','RED'],
+    ['син','BLUE'],
+    ['зелен','GREEN'],
+    ['бел','WHITE'],
+    ['желт','YELLOW'],
+    ['фиолет','PURPLE'],
+    ['бирюз','CYAN'],
+    ['оранж','ORANGE'],
+    ['лайм','LIME'],
+    ['магент','MAGENTA'],
+    ['золот','GOLD'],
+  ];
+  for (const [key, val] of map) {
+    if (text.includes(key)) {
+      if (val === 'music') { toggleMusic(); return; }
+      const sceneBtn = [...scenesEl.children].find(b => b.dataset.scene === val);
+      if (sceneBtn) { sceneBtn.click(); return; }
+      const colorBtn = [...colorsEl.children].find(b => b.textContent === val);
+      if (colorBtn) { colorBtn.click(); return; }
+    }
+  }
+}
+
+async function toggleMusic() {
+  if (state.musicActive) {
+    state.musicActive = false;
+    if (state.micStream) state.micStream.getTracks().forEach(t => t.stop());
+    if (state.audioCtx) state.audioCtx.close();
+    state.scene = 'фон';
+    log('Музыка выключена');
+    return;
+  }
+  try {
+    state.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = state.audioCtx.createMediaStreamSource(state.micStream);
+    state.analyser = state.audioCtx.createAnalyser();
+    state.analyser.fftSize = 256;
+    src.connect(state.analyser);
+    state.musicActive = true;
+    state.scene = 'музыка';
+    log('Музыка с микрофона включена');
+  } catch(e) {
+    log('Ошибка микрофона: ' + e.message);
+  }
+}
+document.getElementById('micMusicBtn').onclick = toggleMusic;
+
+function rand(n) { return Math.floor(Math.random()*n); }
+function hsvToRgb(h,s,v) {
+  let r,g,b;
+  const i = Math.floor(h*6);
+  const f = h*6 - i;
+  const p = v*(1-s);
+  const q = v*(1-f*s);
+  const t = v*(1-(1-f)*s);
+  switch(i%6) {
+    case 0: r=v; g=t; b=p; break;
+    case 1: r=q; g=v; b=p; break;
+    case 2: r=p; g=v; b=t; break;
+    case 3: r=p; g=q; b=v; break;
+    case 4: r=t; g=p; b=v; break;
+    case 5: r=v; g=p; b=q; break;
+  }
+  return [Math.round(r*255), Math.round(g*255), Math.round(b*255)];
+}
+
+function tick(nowMs) {
+  const now = nowMs / 1000;
+  let tr = 0, tg = 0, tb = 0;
+  const scene = state.scene;
+
+  if (scene === 'color') {
+    const c = state.lastColor || [255,0,0];
+    tr = c[0]; tg = c[1]; tb = c[2];
+  } else if (scene === 'радуга') {
+    state.baseHue = (state.baseHue + 0.01) % 1;
+    [tr, tg, tb] = hsvToRgb(state.baseHue, 1, 1);
+  } else if (scene === 'погоня') {
+    const phase = Math.floor(now * 4) % 2;
+    [tr, tg, tb] = phase === 0 ? [255,0,0] : [0,0,255];
+  } else if (scene === 'пульс') {
+    // Плавный романтичный пульс: красный с медленным нарастанием и затуханием
+    const pulse = (Math.sin(now * 2) + 1) / 2;
+    tr = 255;
+    tg = Math.round(50 * pulse);
+    tb = Math.round(50 * pulse);
+  } else if (scene === 'кислота') {
+    if (!state.acidTarget || now - state.acidTime > 0.5) {
+      state.acidTarget = [rand(255), rand(255), rand(255)];
+      state.acidTime = now;
+    }
+    [tr, tg, tb] = state.acidTarget;
+  } else if (scene === 'закат') {
+    const hue = 0.05 + 0.1 * Math.sin(now * 0.5);
+    [tr, tg, tb] = hsvToRgb(hue, 1, 1);
+  } else if (scene === 'океан') {
+    const hue = 0.5 + 0.1 * Math.sin(now * 0.5);
+    [tr, tg, tb] = hsvToRgb(hue, 1, 1);
+  } else if (scene === 'киберпанк') {
+    const phase = Math.floor(now * 2) % 2;
+    [tr, tg, tb] = phase === 0 ? [255,0,255] : [0,255,255];
+  } else if (scene === 'фон') {
+    const i = now * 10;
+    tr = Math.round(105 + 95 * Math.sin(i * 0.05));
+    tg = Math.round(75 + 75 * Math.sin(i * 0.03 + 1));
+    tb = Math.round(150 + 100 * Math.sin(i * 0.04 + 2));
+  } else if (scene === 'музыка' && state.musicActive && state.analyser) {
+    const data = new Uint8Array(state.analyser.frequencyBinCount);
+    state.analyser.getByteFrequencyData(data);
+    let bass = 0;
+    for (let i = 0; i < 8; i++) bass += data[i];
+    bass /= 8;
+    if (bass > 110) {
+      tr = 255; tg = 255; tb = 255;
+    } else {
+      state.baseHue = (state.baseHue + 0.008 + bass / 2000) % 1;
+      [tr, tg, tb] = hsvToRgb(state.baseHue, 1, 1);
+    }
+  } else if (scene === 'выкл') {
+    tr = 0; tg = 0; tb = 0;
+  }
+
+  let step = 0.08;
+  if (scene === 'музыка') step = 0.45;
+  if (scene === 'выкл') step = 0.1;
+  if (scene === 'пульс') step = 0.05; // Плавнее для пульса
+
+  state.baseR += (tr - state.baseR) * step;
+  state.baseG += (tg - state.baseG) * step;
+  state.baseB += (tb - state.baseB) * step;
+
+  let outR = state.baseR;
+  let outG = state.baseG;
+  let outB = state.baseB;
+
+  if (state.strobe) {
+    const phase = Math.floor(now * 10) % 2;
+    outR = phase === 0 ? 255 : 0;
+    outG = outR; outB = outR;
+  }
+
+  if (state.flashStart > 0) {
+    const elapsed = now - state.flashStart;
+    if (elapsed >= state.flashDuration) {
+      state.flashMix = 0;
+      state.flashStart = 0;
+    } else if (elapsed < 0.15) {
+      state.flashMix = elapsed / 0.15;
+    } else if (elapsed < 0.25) {
+      state.flashMix = 1;
+    } else {
+      state.flashMix = Math.max(0, 1 - (elapsed - 0.25) / 0.25);
+    }
+  } else {
+    state.flashMix = 0;
+  }
+
+  if (!state.strobe && state.flashMix > 0) {
+    outR = outR + (255 - outR) * state.flashMix;
+    outG = outG + (255 - outG) * state.flashMix;
+    outB = outB + (255 - outB) * state.flashMix;
+  }
+
+  // Отправляем чаще: каждые 25 мс (40 Гц), чтобы убрать рывки
+  if (connected && characteristic && now - state.lastSend >= 0.025) {
+    state.lastSend = now;
+    const r = Math.max(0, Math.min(255, Math.round(outR)));
+    const g = Math.max(0, Math.min(255, Math.round(outG)));
+    const b = Math.max(0, Math.min(255, Math.round(outB)));
+    sendFireAndForget([0x7e, 0x07, 0x05, 0x03, r, g, b, 0x10, 0xef]);
+  }
+
+  requestAnimationFrame(tick);
+}
+
+requestAnimationFrame(tick);
+document.getElementById('connectBtn').onclick = connect;
+
+window.addEventListener('load', () => {
+  brightSlider.value = state.brightness;
+  brightLabel.textContent = state.brightness + '%';
+});
+</script>
+</body>
+</html>
